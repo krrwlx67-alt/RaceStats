@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'api.dart';
 import 'screens.dart';
+import 'store.dart';
 import 'theme.dart';
 
 void main() {
@@ -22,7 +23,14 @@ class F1App extends StatelessWidget {
   }
 }
 
-/// При запуске проверяет, сохранён ли адрес компьютера.
+class _BootData {
+  final Connection? conn;
+  final Cache cache;
+
+  const _BootData(this.conn, this.cache);
+}
+
+/// При запуске поднимает сохранённые на телефоне данные и адрес компьютера.
 class Boot extends StatefulWidget {
   const Boot({super.key});
 
@@ -31,21 +39,30 @@ class Boot extends StatefulWidget {
 }
 
 class _BootState extends State<Boot> {
-  late final Future<Connection?> _future = Connection.load();
+  late final Future<_BootData> _future = _load();
+
+  Future<_BootData> _load() async {
+    final cache = await Cache.load();
+    final conn = await Connection.load();
+    return _BootData(conn, cache);
+  }
 
   @override
   Widget build(BuildContext context) {
-    return FutureBuilder<Connection?>(
+    return FutureBuilder<_BootData>(
       future: _future,
       builder: (context, snapshot) {
-        if (snapshot.connectionState != ConnectionState.done) {
+        final data = snapshot.data;
+        if (snapshot.connectionState != ConnectionState.done || data == null) {
           return const Scaffold(
             body: Center(child: CircularProgressIndicator()),
           );
         }
-        final conn = snapshot.data;
-        if (conn == null) return const ConnectScreen();
-        return HomeShell(conn: conn);
+        // первый запуск: данных нет и адрес неизвестен
+        if (data.conn == null && data.cache.isEmpty) {
+          return ConnectScreen(cache: data.cache, firstRun: true);
+        }
+        return HomeShell(conn: data.conn, cache: data.cache);
       },
     );
   }

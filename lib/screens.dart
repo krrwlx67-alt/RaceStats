@@ -1,12 +1,24 @@
 import 'package:flutter/material.dart';
 
 import 'api.dart';
+import 'models.dart';
+import 'stats.dart';
+import 'store.dart';
 import 'theme.dart';
 import 'widgets.dart';
 
 // ------------------------------------------------------------------ подключение
 class ConnectScreen extends StatefulWidget {
-  const ConnectScreen({super.key});
+  final Cache cache;
+  final bool firstRun;
+  final Connection? initial;
+
+  const ConnectScreen({
+    super.key,
+    required this.cache,
+    required this.firstRun,
+    this.initial,
+  });
 
   @override
   State<ConnectScreen> createState() => _ConnectScreenState();
@@ -18,6 +30,17 @@ class _ConnectScreenState extends State<ConnectScreen> {
   final _code = TextEditingController();
   bool _busy = false;
   String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    final init = widget.initial;
+    if (init != null) {
+      _host.text = init.host;
+      _port.text = '${init.port}';
+      _code.text = init.code;
+    }
+  }
 
   @override
   void dispose() {
@@ -44,9 +67,15 @@ class _ConnectScreenState extends State<ConnectScreen> {
       await Api(conn).get('/api/tracks');
       await conn.save();
       if (!mounted) return;
-      Navigator.of(context).pushReplacement(
-        MaterialPageRoute(builder: (_) => HomeShell(conn: conn)),
-      );
+      if (widget.firstRun) {
+        Navigator.of(context).pushReplacement(
+          MaterialPageRoute(
+            builder: (_) => HomeShell(conn: conn, cache: widget.cache),
+          ),
+        );
+      } else {
+        Navigator.of(context).pop(conn);
+      }
     } on ApiException catch (e) {
       if (!mounted) return;
       setState(() {
@@ -72,6 +101,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      appBar: widget.firstRun ? null : AppBar(title: const Text('Компьютер')),
       body: SafeArea(
         child: Center(
           child: SingleChildScrollView(
@@ -81,19 +111,22 @@ class _ConnectScreenState extends State<ConnectScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  const Text(
-                    'F1 Telemetry',
-                    style: TextStyle(
-                      color: kOn,
-                      fontSize: 34,
-                      fontWeight: FontWeight.w800,
+                  if (widget.firstRun)
+                    const Text(
+                      'F1 Telemetry',
+                      style: TextStyle(
+                        color: kOn,
+                        fontSize: 34,
+                        fontWeight: FontWeight.w800,
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 6),
+                  if (widget.firstRun) const SizedBox(height: 6),
                   const Text(
                     'Подключись к программе на компьютере. Адрес, порт и код '
                     'показаны на странице «Телефон». Телефон и компьютер '
-                    'должны быть в одной Wi-Fi сети.',
+                    'должны быть в одной Wi-Fi сети. После первой синхронизации '
+                    'история и статистика остаются на телефоне и открываются '
+                    'без связи с компьютером.',
                     style: TextStyle(color: kOnVar, fontSize: 14),
                   ),
                   const SizedBox(height: 24),
@@ -150,10 +183,18 @@ class _ConnectScreenState extends State<ConnectScreen> {
 // ----------------------------------------------------------------- главный экран
 const _titles = ['История', 'Live', 'Статистика'];
 
-class HomeShell extends StatefulWidget {
-  final Connection conn;
+String _formatSynced(String iso) {
+  final d = DateTime.tryParse(iso);
+  if (d == null) return iso;
+  String two(int n) => n.toString().padLeft(2, '0');
+  return '${two(d.day)}.${two(d.month)} ${two(d.hour)}:${two(d.minute)}';
+}
 
-  const HomeShell({super.key, required this.conn});
+class HomeShell extends StatefulWidget {
+  final Connection? conn;
+  final Cache cache;
+
+  const HomeShell({super.key, required this.conn, required this.cache});
 
   @override
   State<HomeShell> createState() => _HomeShellState();
@@ -161,36 +202,165 @@ class HomeShell extends StatefulWidget {
 
 class _HomeShellState extends State<HomeShell> {
   int _index = 0;
-  late final Api _api = Api(widget.conn);
+  Connection? _conn;
+  bool _syncing = false;
+  SyncResult? _last;
 
-  Future<void> _disconnect() async {
-    await Connection.clear();
+  @override
+  void initState() {
+    super.initState();
+    _conn = widget.conn;
+    _sync();
+  }
+
+  Future<void> _sync() async {
+    final conn = _conn;
+    if (conn == null || _syncing) return;
+    setState(() => _syncing = true);
+    final result = await syncCache(Api(conn), widget.cache);
     if (!mounted) return;
-    Navigator.of(
-      context,
-    ).pushReplacement(MaterialPageRoute(builder: (_) => const ConnectScreen()));
+    setState(() {
+      _syncing = false;
+      _last = result;
+    });
+  }
+
+  Future<void> _openConnect() async {
+    final result = await Navigator.of(context).push<Connection>(
+      MaterialPageRoute(
+        builder: (_) =>
+            ConnectScreen(cache: widget.cache, firstRun: false, initial: _conn),
+      ),
+    );
+    if (result != null && mounted) {
+      setState(() => _conn = result);
+      _sync();
+    }
+  }
+
+  Future<void> _clearData() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Очистить данные?'),
+        content: const Text(
+          'Сохранённая на телефоне история и статистика будут удалены. '
+          'С компьютера их можно загрузить заново.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Отмена'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Очистить'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await widget.cache.clear();
+    if (!mounted) return;
+    setState(() => _last = null);
+  }
+
+  void _onMenu(String value) {
+    if (value == 'connect') {
+      _openConnect();
+    } else if (value == 'clear') {
+      _clearData();
+    }
+  }
+
+  String _statusText() {
+    if (_syncing) return 'Синхронизация…';
+    final at = widget.cache.syncedAt;
+    final when = at == null ? 'ещё не было' : _formatSynced(at);
+    final result = _last;
+    if (_conn == null) {
+      return 'Нет подключения к компьютеру. Показаны сохранённые данные ($when).';
+    }
+    if (result != null && !result.ok) {
+      return '${result.message} Показаны сохранённые данные ($when).';
+    }
+    return 'Обновлено: $when';
+  }
+
+  bool get _statusOk {
+    if (_syncing) return true;
+    final result = _last;
+    return _conn != null && (result == null || result.ok);
+  }
+
+  Widget _statusBar() {
+    final ok = _statusOk;
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      decoration: BoxDecoration(
+        color: ok ? kSurfHi : kSec,
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Text(
+        _statusText(),
+        style: TextStyle(color: ok ? kOnVar : kSecOn, fontSize: 12),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
+    final syncButton = _syncing
+        ? const Padding(
+            padding: EdgeInsets.all(14),
+            child: SizedBox(
+              width: 22,
+              height: 22,
+              child: CircularProgressIndicator(strokeWidth: 2.5),
+            ),
+          )
+        : IconButton(
+            tooltip: 'Обновить данные',
+            icon: const Icon(Icons.sync),
+            onPressed: _conn == null ? _openConnect : _sync,
+          );
+
     return Scaffold(
       appBar: AppBar(
         title: Text(_titles[_index]),
         actions: [
-          IconButton(
-            tooltip: 'Сменить компьютер',
-            icon: const Icon(Icons.link_off),
-            onPressed: _disconnect,
+          syncButton,
+          PopupMenuButton<String>(
+            onSelected: _onMenu,
+            itemBuilder: (context) => const [
+              PopupMenuItem<String>(
+                value: 'connect',
+                child: Text('Адрес компьютера'),
+              ),
+              PopupMenuItem<String>(
+                value: 'clear',
+                child: Text('Очистить сохранённые данные'),
+              ),
+            ],
           ),
         ],
       ),
-      body: IndexedStack(
-        index: _index,
+      body: Column(
         children: [
-          HistoryPage(api: _api),
-          const PlaceholderPage('Live появится в следующей версии приложения.'),
-          const PlaceholderPage(
-            'Статистика появится в следующей версии приложения.',
+          _statusBar(),
+          Expanded(
+            child: IndexedStack(
+              index: _index,
+              children: [
+                HistoryPage(cache: widget.cache, onRefresh: _sync),
+                const PlaceholderPage(
+                  'Live появится в следующей версии приложения.',
+                ),
+                StatsPage(cache: widget.cache),
+              ],
+            ),
           ),
         ],
       ),
@@ -248,91 +418,35 @@ const kGroups = <Group>[
 ];
 
 class HistoryPage extends StatefulWidget {
-  final Api api;
+  final Cache cache;
+  final Future<void> Function() onRefresh;
 
-  const HistoryPage({super.key, required this.api});
+  const HistoryPage({super.key, required this.cache, required this.onRefresh});
 
   @override
   State<HistoryPage> createState() => _HistoryPageState();
 }
 
 class _HistoryPageState extends State<HistoryPage> {
-  List<SessionInfo> _all = [];
   String _filter = 'all';
-  String? _error;
-  bool _loading = true;
-
-  @override
-  void initState() {
-    super.initState();
-    _load();
-  }
-
-  Future<void> _load() async {
-    try {
-      final data = await widget.api.get('/api/sessions') as List<dynamic>;
-      final sessions = data
-          .map((e) => SessionInfo.fromJson(e as Map<String, dynamic>))
-          .toList();
-      if (!mounted) return;
-      setState(() {
-        _all = sessions;
-        _error = null;
-        _loading = false;
-      });
-    } on ApiException catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _error = e.message;
-        _loading = false;
-      });
-    }
-  }
 
   List<SessionInfo> _visible() {
+    final all = widget.cache.sessions;
     final group = kGroups.firstWhere((g) => g.key == _filter);
     final types = group.types;
-    if (types == null) return _all;
-    return _all.where((s) => types.contains(s.typeId)).toList();
+    if (types == null) return all;
+    return all.where((s) => types.contains(s.typeId)).toList();
   }
 
   int _count(Group g) {
+    final all = widget.cache.sessions;
     final types = g.types;
-    if (types == null) return _all.length;
-    return _all.where((s) => types.contains(s.typeId)).length;
+    if (types == null) return all.length;
+    return all.where((s) => types.contains(s.typeId)).length;
   }
 
   @override
   Widget build(BuildContext context) {
-    if (_loading) {
-      return const Center(child: CircularProgressIndicator());
-    }
-    if (_error != null) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(32),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                _error!,
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: kOnVar, fontSize: 15),
-              ),
-              const SizedBox(height: 16),
-              FilledButton(
-                onPressed: () {
-                  setState(() => _loading = true);
-                  _load();
-                },
-                child: const Text('Повторить'),
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-
     final sessions = _visible();
     final laps = sessions.fold<int>(0, (sum, s) => sum + s.laps);
     final bests = sessions
@@ -344,7 +458,7 @@ class _HistoryPageState extends State<HistoryPage> {
         : bests.reduce((a, b) => a < b ? a : b);
 
     return RefreshIndicator(
-      onRefresh: _load,
+      onRefresh: widget.onRefresh,
       child: ListView(
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
@@ -389,12 +503,15 @@ class _HistoryPageState extends State<HistoryPage> {
           ),
           const SizedBox(height: 12),
           if (sessions.isEmpty)
-            const Padding(
-              padding: EdgeInsets.all(32),
+            Padding(
+              padding: const EdgeInsets.all(32),
               child: Text(
-                'В этой категории пока нет сессий.',
+                widget.cache.isEmpty
+                    ? 'Пока нет сохранённых сессий. Подключись к компьютеру '
+                          'и потяни список вниз, чтобы загрузить историю.'
+                    : 'В этой категории пока нет сессий.',
                 textAlign: TextAlign.center,
-                style: TextStyle(color: kOnVar),
+                style: const TextStyle(color: kOnVar),
               ),
             ),
           for (final s in sessions)
@@ -402,7 +519,7 @@ class _HistoryPageState extends State<HistoryPage> {
               session: s,
               onTap: () => Navigator.of(context).push(
                 MaterialPageRoute(
-                  builder: (_) => LapsPage(api: widget.api, session: s),
+                  builder: (_) => LapsPage(cache: widget.cache, session: s),
                 ),
               ),
             ),
@@ -475,80 +592,43 @@ class SessionCard extends StatelessWidget {
 }
 
 // ------------------------------------------------------------------------ круги
-class LapsPage extends StatefulWidget {
-  final Api api;
+class LapsPage extends StatelessWidget {
+  final Cache cache;
   final SessionInfo session;
 
-  const LapsPage({super.key, required this.api, required this.session});
-
-  @override
-  State<LapsPage> createState() => _LapsPageState();
-}
-
-class _LapsPageState extends State<LapsPage> {
-  late final Future<List<LapInfo>> _future = _load();
-
-  Future<List<LapInfo>> _load() async {
-    final data = await widget.api.get('/api/laps', {
-      'uid': widget.session.uid,
-    }) as List<dynamic>;
-    return data
-        .map((e) => LapInfo.fromJson(e as Map<String, dynamic>))
-        .toList();
-  }
+  const LapsPage({super.key, required this.cache, required this.session});
 
   @override
   Widget build(BuildContext context) {
-    final s = widget.session;
+    final laps = cache.laps[session.uid] ?? <LapInfo>[];
+    final validTimes = laps.where((l) => l.valid).map((l) => l.ms);
+    final int? best = validTimes.isEmpty
+        ? null
+        : validTimes.reduce((a, b) => a < b ? a : b);
     return Scaffold(
-      appBar: AppBar(title: Text(s.track)),
-      body: FutureBuilder<List<LapInfo>>(
-        future: _future,
-        builder: (context, snapshot) {
-          if (snapshot.connectionState != ConnectionState.done) {
-            return const Center(child: CircularProgressIndicator());
-          }
-          if (snapshot.hasError) {
-            return Center(
-              child: Padding(
-                padding: const EdgeInsets.all(32),
-                child: Text(
-                  snapshot.error.toString(),
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(color: kOnVar, fontSize: 15),
-                ),
+      appBar: AppBar(title: Text(session.track)),
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(left: 6, bottom: 12),
+            child: Text(
+              '${session.kind}  ·  ${formatWhen(session.when)}',
+              style: const TextStyle(color: kOnVar, fontSize: 13),
+            ),
+          ),
+          if (laps.isEmpty)
+            const Padding(
+              padding: EdgeInsets.all(32),
+              child: Text(
+                'В этой сессии нет завершённых кругов.',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: kOnVar),
               ),
-            );
-          }
-          final laps = snapshot.data ?? <LapInfo>[];
-          final validTimes = laps.where((l) => l.valid).map((l) => l.ms);
-          final int? best = validTimes.isEmpty
-              ? null
-              : validTimes.reduce((a, b) => a < b ? a : b);
-          return ListView(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
-            children: [
-              Padding(
-                padding: const EdgeInsets.only(left: 6, bottom: 12),
-                child: Text(
-                  '${s.kind}  ·  ${formatWhen(s.when)}',
-                  style: const TextStyle(color: kOnVar, fontSize: 13),
-                ),
-              ),
-              if (laps.isEmpty)
-                const Padding(
-                  padding: EdgeInsets.all(32),
-                  child: Text(
-                    'В этой сессии нет завершённых кругов.',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(color: kOnVar),
-                  ),
-                ),
-              for (final lap in laps)
-                LapCard(lap: lap, best: lap.valid && lap.ms == best),
-            ],
-          );
-        },
+            ),
+          for (final lap in laps)
+            LapCard(lap: lap, best: lap.valid && lap.ms == best),
+        ],
       ),
     );
   }
